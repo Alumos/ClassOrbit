@@ -93,7 +93,7 @@ CHAT_LOAD_TEST=1 CHAT_LOAD_DURATION=30m go test ./backend -run '^TestChatLoad$' 
 
 另外通过官方 Caddy 2.10.2、本机独立代理端口完成签到、SSE 快照、发送、接收与清空验收。单条消息发送至接收 0.9ms，证明该配置未缓冲 SSE；这不是并发代理压力测试。预览班级均为虚拟学生。
 
-## 私聊扩展（feat/direct-messages，未发布）
+## 私聊扩展（v1.11.0）
 
 在群聊基础上扩展同场次私聊，无数据库结构变更，沿用 `CHAT_ENABLED` 开关与 `classorbit_student` 凭证。
 
@@ -116,4 +116,4 @@ CHAT_LOAD_TEST=1 CHAT_LOAD_DURATION=30m go test ./backend -run '^TestChatLoad$' 
 
 - `go build`、`go vet`、`go test -race ./backend` 通过（约 62 秒，含原群聊测试无回归）。新增 `backend/chat_dm_test.go`：对象列表与隔离、教师可见性与控制、暂停镜像、撤销与有界。
 - 前端新增 `frontend/src/ChatDirect.test.tsx` 4 项；全套 15 文件 45 测试 + 生产构建通过（本机 Node 26 需 `--localstorage-file` 变通，CI Node 22 无此问题）。
-- 未做生产代理链路私聊压测；未操作生产数据。正式发布时再更新 VERSION/CHANGELOG 版本标题。
+- 未做生产代理链路私聊压测；未操作生产数据。端到端实测（临时服务）：双学生签到→私聊对象列表→SSE 实时收发→教师会话列表均通过。随 v1.11.0 发布，VERSION/CHANGELOG 已更新。

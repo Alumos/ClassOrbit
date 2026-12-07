@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -139,4 +140,85 @@ func (s *store) clearChatTokens() error {
 }
 func (s *store) auditChat(roomID int64, action string, count int) error {
 	return addAudit(s, "chat."+action, "attendance", roomID, "聊天室管理", fmt.Sprintf("%s; messages=%d", action, count))
+}
+
+// auditChatDM records a direct-message clear without storing any chat content.
+func (s *store) auditChatDM(roomID int64, key string, count int) error {
+	return addAudit(s, "chat.dm_clear", "attendance", roomID, "私聊管理", fmt.Sprintf("clear; key=%s; messages=%d", key, count))
+}
+
+const dmEligibleQuery = `SELECT st.id,st.student_no,st.name FROM attendance_records r
+ JOIN students st ON st.id=r.student_id
+ JOIN attendance_sessions a ON a.id=r.session_id
+ JOIN classes c ON c.id=a.class_id
+ WHERE r.session_id=? AND r.status IN ('present','late')
+ AND a.status='active' AND a.deleted_at IS NULL AND c.deleted_at IS NULL
+ AND st.deleted_at IS NULL AND st.class_id=c.id`
+
+// dmEligiblePeers lists classmates who may receive direct messages this session.
+func (s *store) dmEligiblePeers(sessionID int64) ([]chatPeer, error) {
+	rows, err := s.Query(dmEligibleQuery+` ORDER BY CAST(st.student_no AS INTEGER),st.student_no`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	peers := []chatPeer{}
+	for rows.Next() {
+		var id int64
+		var no, name string
+		if err := rows.Scan(&id, &no, &name); err != nil {
+			return nil, err
+		}
+		peerID := strconv.FormatInt(id, 10)
+		peers = append(peers, chatPeer{Peer: peerID, Role: "student", ID: peerID, Name: name, StudentNo: no})
+	}
+	return peers, rows.Err()
+}
+
+// dmPeerEligible verifies one direct-message counterpart in the same session.
+func (s *store) dmPeerEligible(sessionID, studentID int64) (chatPeer, error) {
+	var id int64
+	var no, name string
+	err := s.QueryRow(dmEligibleQuery+` AND st.id=?`, sessionID, studentID).Scan(&id, &no, &name)
+	if err != nil {
+		return chatPeer{}, err
+	}
+	peerID := strconv.FormatInt(id, 10)
+	return chatPeer{Peer: peerID, Role: "student", ID: peerID, Name: name, StudentNo: no}, nil
+}
+
+// dmEligibleBySession returns participant tokens per session for bounded
+// reconcile of in-memory DM rooms. Only sessions holding DM rooms are queried.
+func (s *store) dmEligibleBySession(sessions []int64) (map[int64]map[string]bool, error) {
+	result := make(map[int64]map[string]bool)
+	if len(sessions) == 0 || len(sessions) > chatMaxDMRooms {
+		return result, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(sessions)), ",")
+	args := make([]any, 0, len(sessions))
+	for _, id := range sessions {
+		args = append(args, id)
+	}
+	rows, err := s.Query(`SELECT a.id,st.id FROM attendance_sessions a
+ JOIN attendance_records r ON r.session_id=a.id
+ JOIN students st ON st.id=r.student_id
+ JOIN classes c ON c.id=a.class_id
+ WHERE a.id IN (`+placeholders+`) AND a.status='active' AND a.deleted_at IS NULL
+ AND c.deleted_at IS NULL AND st.deleted_at IS NULL AND st.class_id=c.id
+ AND r.status IN ('present','late')`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sessionID, studentID int64
+		if err := rows.Scan(&sessionID, &studentID); err != nil {
+			return nil, err
+		}
+		if result[sessionID] == nil {
+			result[sessionID] = make(map[string]bool)
+		}
+		result[sessionID]["s"+strconv.FormatInt(studentID, 10)] = true
+	}
+	return result, rows.Err()
 }

@@ -92,3 +92,28 @@ CHAT_LOAD_TEST=1 CHAT_LOAD_DURATION=30m go test ./backend -run '^TestChatLoad$' 
 500 连接达到上限后，第 501 个连接按预期返回 429。三组测试全部通过（总计约 91 秒）；500 连接组 Go 堆约 22.2→23.1MB，包含同进程客户端，不是服务端独立 RSS。
 
 另外通过官方 Caddy 2.10.2、本机独立代理端口完成签到、SSE 快照、发送、接收与清空验收。单条消息发送至接收 0.9ms，证明该配置未缓冲 SSE；这不是并发代理压力测试。预览班级均为虚拟学生。
+
+## 私聊扩展（feat/direct-messages，未发布）
+
+在群聊基础上扩展同场次私聊，无数据库结构变更，沿用 `CHAT_ENABLED` 开关与 `classorbit_student` 凭证。
+
+### 产品规则
+
+- 学生可私聊本场已签到（present/late）的同班同学和老师；老师置顶显示。资格由服务端按凭证 + 考勤记录实时校验，双方任一失去资格即清除会话。
+- 老师可查看本班任意私聊会话：学生↔学生为只读观察（发言返回 403 `dm_forbidden`），老师↔学生可发言；可单独清空某个会话，审计 `chat.dm_clear` 只记 key 与条数。
+- 群聊「暂停发言」同步禁止学生私聊发言（老师↔学生不受影响）；清空群聊不清空私聊；结束课堂、删除学生/班级、考勤改 absent/leave、恢复数据库均清除私聊。
+- 私聊消息仅内存暂存：每会话最多 200 条/256KiB、保留 2 小时；全局最多 200 会话、每会话 8 连接、每学生 3 条私聊流、教师私聊流共 10 条，全局 500 连接与群聊共享。
+- 产品假设（提问未获回复，按推荐项实现）：范围＝同班同学互聊 + 学生↔老师；老师可查看/清空。如需「仅学生↔老师」或「老师无权查看」，需另行调整。
+
+### 实现要点
+
+- `chatHub` 增 `dms map[string]*chatRoom`，key＝`{sessionId}-{参与者A}-{参与者B}`（字典序，`s{id}`/`t1`）；复用群聊 epoch/去重/限流/队列/撤销机制，`send` 拆出共享 `appendLocked`，`manage` 拆出 `clearRoomLocked`。
+- 学生路由 `/api/public/chat/dm/peers`、`/api/public/chat/dm/{peer}/events|messages`；教师路由 `/api/chat/rooms/{sessionId}/dm`、`.../dm/{key}/events|messages`、`DELETE .../dm/{key}/messages`。SSE 循环复用 `streamChatEvents`，仍在鉴权后释放维护锁。
+- `reconcileChat` 增 `dmEligibleBySession` 批量核验（只查持有 DM 房的场次）；DB 失败仍 fail-closed `reset(false)`。
+- 前端学生页/管理页加「群聊 / 私聊」`.segment` 切换；私聊对象列表含在线点、未读徽标（内存 seen seq，不持久化）、最后一条预览；移动端列表↔会话返回；老师观察模式隐藏输入框。
+
+### 验证
+
+- `go build`、`go vet`、`go test -race ./backend` 通过（约 62 秒，含原群聊测试无回归）。新增 `backend/chat_dm_test.go`：对象列表与隔离、教师可见性与控制、暂停镜像、撤销与有界。
+- 前端新增 `frontend/src/ChatDirect.test.tsx` 4 项；全套 15 文件 45 测试 + 生产构建通过（本机 Node 26 需 `--localstorage-file` 变通，CI Node 22 无此问题）。
+- 未做生产代理链路私聊压测；未操作生产数据。正式发布时再更新 VERSION/CHANGELOG 版本标题。

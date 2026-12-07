@@ -85,6 +85,14 @@ func (s *server) chatRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/chat/rooms/{sessionId}/messages", s.sendChatMessage)
 	mux.HandleFunc("PATCH /api/chat/rooms/{sessionId}", s.manageChat)
 	mux.HandleFunc("DELETE /api/chat/rooms/{sessionId}/messages", s.manageChat)
+	// Direct messages: students address a peer, teachers address a room key.
+	mux.HandleFunc("GET /api/public/chat/dm/peers", s.getChatPeers)
+	mux.HandleFunc("GET /api/public/chat/dm/{peer}/events", s.chatDMEvents)
+	mux.HandleFunc("POST /api/public/chat/dm/{peer}/messages", s.sendChatDMMessage)
+	mux.HandleFunc("GET /api/chat/rooms/{sessionId}/dm", s.getChatDMConversations)
+	mux.HandleFunc("GET /api/chat/rooms/{sessionId}/dm/{key}/events", s.chatDMEvents)
+	mux.HandleFunc("POST /api/chat/rooms/{sessionId}/dm/{key}/messages", s.sendChatDMMessage)
+	mux.HandleFunc("DELETE /api/chat/rooms/{sessionId}/dm/{key}/messages", s.clearChatDM)
 }
 func chatError(w http.ResponseWriter, err error) {
 	var failure *chatFailure
@@ -349,18 +357,26 @@ func (s *server) chatEvents(w http.ResponseWriter, r *http.Request) {
 		chatError(w, err)
 		return
 	}
+	client, err := s.chat.subscribe(id, sender, hash, time.Now())
+	if err != nil {
+		chatError(w, err)
+		return
+	}
+	s.streamChatEvents(w, r, client)
+}
+
+// streamChatEvents runs the SSE loop shared by group and direct-message rooms.
+// It releases the maintenance/authorization lease before any network I/O.
+func (s *server) streamChatEvents(w http.ResponseWriter, r *http.Request, client *chatClient) {
 	controller := http.NewResponseController(w)
-	if err = controller.SetWriteDeadline(time.Time{}); err != nil {
+	if err := controller.SetWriteDeadline(time.Time{}); err != nil {
+		s.chat.unsubscribe(client)
 		chatError(w, err)
 		return
 	}
 	if _, ok := w.(http.Flusher); !ok {
+		s.chat.unsubscribe(client)
 		chatError(w, errors.New("SSE flushing unsupported"))
-		return
-	}
-	client, err := s.chat.subscribe(id, sender, hash, time.Now())
-	if err != nil {
-		chatError(w, err)
 		return
 	}
 	defer s.chat.unsubscribe(client)
@@ -416,6 +432,230 @@ func (s *server) chatEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// chatDMTarget resolves a student's identity plus the requested peer into a
+// canonical room key and member list. Both sides must be eligible right now.
+func (s *server) chatDMTarget(r *http.Request) (string, int64, []chatSender, chatSender, string, error) {
+	identity, err := s.chatStudent(r)
+	if err != nil {
+		return "", 0, nil, chatSender{}, "", err
+	}
+	self := chatSender{"student", strconv.FormatInt(identity.StudentID, 10), identity.Name}
+	peerValue := r.PathValue("peer")
+	var peer chatSender
+	if peerValue == "teacher" {
+		account, accountErr := s.db.teacherAccount()
+		if accountErr != nil {
+			return "", 0, nil, chatSender{}, "", accountErr
+		}
+		peer = chatSender{"teacher", "1", account.Username}
+	} else {
+		peerID, parseErr := strconv.ParseInt(peerValue, 10, 64)
+		if parseErr != nil || peerID <= 0 || peerID == identity.StudentID {
+			return "", 0, nil, chatSender{}, "", chatFail(422, "invalid_peer", "私聊对象无效")
+		}
+		info, peerErr := s.db.dmPeerEligible(identity.RoomID, peerID)
+		if errors.Is(peerErr, sql.ErrNoRows) {
+			return "", 0, nil, chatSender{}, "", chatFail(404, "peer_unavailable", "对方已不在本场课堂，无法私聊")
+		}
+		if peerErr != nil {
+			return "", 0, nil, chatSender{}, "", peerErr
+		}
+		peer = chatSender{"student", info.ID, info.Name}
+	}
+	members := []chatSender{self, peer}
+	key := dmKeyFor(identity.RoomID, chatDMParticipant(self), chatDMParticipant(peer))
+	return key, identity.RoomID, members, self, identity.TokenHash, nil
+}
+
+// chatDMMembers resolves a teacher-supplied key into eligible room members.
+// Teachers may watch any conversation of the active session but only speak in
+// conversations they belong to (enforced by sendDM).
+func (s *server) chatDMMembers(r *http.Request) (string, int64, []chatSender, chatSender, string, error) {
+	session, sender, hash, err := s.chatActor(r)
+	if err != nil {
+		return "", 0, nil, chatSender{}, "", err
+	}
+	key := r.PathValue("key")
+	keySession, a, b, ok := parseDMKey(key)
+	if !ok || keySession != session {
+		return "", 0, nil, chatSender{}, "", chatFail(422, "invalid_key", "私聊会话无效")
+	}
+	members := make([]chatSender, 0, 2)
+	for _, token := range []string{a, b} {
+		if token == "t1" {
+			members = append(members, sender)
+			continue
+		}
+		studentID, _ := strconv.ParseInt(token[1:], 10, 64)
+		info, peerErr := s.db.dmPeerEligible(session, studentID)
+		if errors.Is(peerErr, sql.ErrNoRows) {
+			return "", 0, nil, chatSender{}, "", chatFail(404, "peer_unavailable", "该学生已不在本场课堂")
+		}
+		if peerErr != nil {
+			return "", 0, nil, chatSender{}, "", peerErr
+		}
+		members = append(members, chatSender{"student", info.ID, info.Name})
+	}
+	return key, session, members, sender, hash, nil
+}
+
+func (s *server) getChatPeers(w http.ResponseWriter, r *http.Request) {
+	if !s.chatEnabled(w) {
+		return
+	}
+	identity, err := s.chatStudent(r)
+	if err != nil {
+		chatError(w, err)
+		return
+	}
+	peers, err := s.db.dmEligiblePeers(identity.RoomID)
+	if err != nil {
+		chatError(w, err)
+		return
+	}
+	account, err := s.db.teacherAccount()
+	if err != nil {
+		chatError(w, err)
+		return
+	}
+	selfID := strconv.FormatInt(identity.StudentID, 10)
+	stats := s.chat.dmPeerStats(identity.RoomID, "s"+selfID)
+	teacherStat := stats["t1"]
+	result := make([]chatPeer, 0, len(peers)+1)
+	result = append(result, chatPeer{Peer: "teacher", Role: "teacher", ID: "1", Name: account.Username, Online: teacherStat.Online, MessageCount: teacherStat.MessageCount, LatestSeq: teacherStat.LatestSeq, LastMessage: teacherStat.LastMessage})
+	for _, peer := range peers {
+		if peer.ID == selfID {
+			continue
+		}
+		st := stats["s"+peer.ID]
+		peer.Online = st.Online
+		peer.MessageCount = st.MessageCount
+		peer.LatestSeq = st.LatestSeq
+		peer.LastMessage = st.LastMessage
+		result = append(result, peer)
+	}
+	writeJSON(w, 200, result)
+}
+
+func (s *server) chatDMEvents(w http.ResponseWriter, r *http.Request) {
+	if !s.chatEnabled(w) {
+		return
+	}
+	var key string
+	var session int64
+	var members []chatSender
+	var sender chatSender
+	var hash string
+	var err error
+	if strings.HasPrefix(r.URL.Path, "/api/public/") {
+		key, session, members, sender, hash, err = s.chatDMTarget(r)
+	} else {
+		key, session, members, sender, hash, err = s.chatDMMembers(r)
+	}
+	if err != nil {
+		chatError(w, err)
+		return
+	}
+	client, err := s.chat.subscribeDM(key, session, members, sender, hash, sender.Role == "teacher", time.Now())
+	if err != nil {
+		chatError(w, err)
+		return
+	}
+	s.streamChatEvents(w, r, client)
+}
+
+func (s *server) sendChatDMMessage(w http.ResponseWriter, r *http.Request) {
+	if !s.chatEnabled(w) || !requireChatOrigin(w, r) {
+		return
+	}
+	var key string
+	var session int64
+	var members []chatSender
+	var sender chatSender
+	var err error
+	if strings.HasPrefix(r.URL.Path, "/api/public/") {
+		key, session, members, sender, _, err = s.chatDMTarget(r)
+	} else {
+		key, session, members, sender, _, err = s.chatDMMembers(r)
+	}
+	if err != nil {
+		chatError(w, err)
+		return
+	}
+	var input chatMessageInput
+	if !decodeChat(w, r, &input) {
+		return
+	}
+	input.Text = strings.TrimSpace(input.Text)
+	if !utf8.ValidString(input.Text) || input.Text == "" || utf8.RuneCountInString(input.Text) > 500 || !validClientMessageID(input.ClientMessageID) {
+		chatError(w, chatFail(422, "invalid_message", "请输入 1–500 个字符的消息"))
+		return
+	}
+	message, duplicate, err := s.chat.sendDM(key, session, members, sender, input, time.Now())
+	if err != nil {
+		chatError(w, err)
+		return
+	}
+	status := 201
+	if duplicate {
+		status = 200
+	}
+	writeJSON(w, status, message)
+}
+
+func (s *server) getChatDMConversations(w http.ResponseWriter, r *http.Request) {
+	if !s.chatEnabled(w) {
+		return
+	}
+	id, _, _, err := s.chatActor(r)
+	if err != nil {
+		chatError(w, err)
+		return
+	}
+	writeJSON(w, 200, s.chat.dmConversations(id))
+}
+
+func (s *server) clearChatDM(w http.ResponseWriter, r *http.Request) {
+	if !s.chatEnabled(w) || !requireChatOrigin(w, r) {
+		return
+	}
+	id, _, _, err := s.chatActor(r)
+	if err != nil {
+		chatError(w, err)
+		return
+	}
+	key := r.PathValue("key")
+	keySession, _, _, ok := parseDMKey(key)
+	if !ok || keySession != id {
+		chatError(w, chatFail(422, "invalid_key", "私聊会话无效"))
+		return
+	}
+	if !s.chat.allowControl(time.Now()) {
+		chatError(w, chatFail(429, "rate_limit", "管理操作过于频繁，请稍后再试"))
+		return
+	}
+	count, exists := s.chat.dmStats(key)
+	if !exists {
+		chatError(w, chatFail(404, "dm_not_found", "该私聊暂无消息"))
+		return
+	}
+	if err = s.db.auditChatDM(id, key, count); err != nil {
+		chatError(w, err)
+		return
+	}
+	epoch, err := randomURLToken()
+	if err != nil {
+		chatError(w, err)
+		return
+	}
+	snapshot, err := s.chat.manageDM(key, epoch, time.Now())
+	if err != nil {
+		chatError(w, err)
+		return
+	}
+	writeJSON(w, 200, snapshot)
+}
+
 // Caller holds maintenance and chatAccess leases. Fail closed if validation
 // fails; do not keep broadcasting with stale authorization after a DB failure.
 func (s *server) reconcileChat() {
@@ -440,7 +680,13 @@ func (s *server) reconcileChat() {
 	for _, room := range rooms {
 		active[room.RoomID] = true
 	}
-	s.chat.reconcile(active, validStudents, validTeachers, time.Now())
+	dmEligible, err := s.db.dmEligibleBySession(s.chat.dmSessions())
+	if err != nil {
+		log.Printf("chat authorization refresh failed: %v", err)
+		s.chat.reset(false)
+		return
+	}
+	s.chat.reconcile(active, validStudents, validTeachers, dmEligible, time.Now())
 }
 func (s *server) startChatScheduler() func() {
 	ctx, cancel := context.WithCancel(context.Background())

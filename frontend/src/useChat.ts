@@ -28,17 +28,18 @@ export function useChat(base: string) {
     const connect = async () => {
       if (!active) return
       try {
-        if (base === '/public/chat') {
-          const next = await chatApi<ChatIdentity>(`${base}/session`, { signal: controller.signal })
+        if (base.startsWith('/public/chat')) {
+          const next = await chatApi<ChatIdentity>('/public/chat/session', { signal: controller.signal })
           if (!active) return
           const nextKey = `${next.roomId}:${next.studentId}`
           if (studentKey && studentKey !== nextKey) setSnapshot(null)
           studentKey = nextKey
           setIdentity(next)
         } else {
+          const roomId = Number(base.split('/')[3])
           const rooms = await chatApi<ChatRoom[]>('/chat/rooms', { signal: controller.signal })
           if (!active) return
-          if (!rooms.some(room => base === `/chat/rooms/${room.roomId}`)) throw new ChatError('课堂已结束', 404)
+          if (!rooms.some(room => room.roomId === roomId)) throw new ChatError('课堂已结束', 404)
         }
         const stream = new EventSource(`/api${base}/events`)
         source = stream
@@ -63,8 +64,8 @@ export function useChat(base: string) {
         event<{ epoch: string; firstSeq: number }>('history_trimmed', data => {
           setSnapshot(current => current?.epoch === data.epoch ? { ...current, messages: current.messages.filter(message => message.seq >= data.firstSeq) } : current)
         })
-        event<{ epoch: string; onlineStudents: number }>('presence', data => {
-          setSnapshot(current => current?.epoch === data.epoch ? { ...current, onlineStudents: data.onlineStudents } : current)
+        event<{ epoch: string; onlineStudents: number; onlinePeers?: string[] }>('presence', data => {
+          setSnapshot(current => current?.epoch === data.epoch ? { ...current, onlineStudents: data.onlineStudents, onlinePeers: data.onlinePeers ?? current.onlinePeers } : current)
         })
         event<{ epoch: string; paused: boolean }>('room_state', data => {
           setSnapshot(current => current?.epoch === data.epoch ? { ...current, paused: data.paused } : current)

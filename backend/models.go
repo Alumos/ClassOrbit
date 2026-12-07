@@ -402,6 +402,7 @@ type chatSnapshot struct {
 	Messages       []chatMessage `json:"messages"`
 	OnlineStudents int           `json:"onlineStudents"`
 	Paused         bool          `json:"paused"`
+	OnlinePeers    []string      `json:"onlinePeers,omitempty"`
 }
 type chatIdentity struct {
 	TokenHash string `json:"-"`
@@ -426,4 +427,28 @@ type chatMessageInput struct {
 	Text            string `json:"text"`
 	ClientMessageID string `json:"clientMessageId"`
 	Epoch           string `json:"epoch"`
+}
+
+// chatPeer is one eligible direct-message counterpart in the current session.
+type chatPeer struct {
+	Peer         string       `json:"peer"`
+	Role         string       `json:"role"`
+	ID           string       `json:"id"`
+	Name         string       `json:"name"`
+	StudentNo    string       `json:"studentNo,omitempty"`
+	Online       bool         `json:"online"`
+	MessageCount int          `json:"messageCount"`
+	LatestSeq    uint64       `json:"latestSeq"`
+	LastMessage  *chatMessage `json:"lastMessage,omitempty"`
+}
+
+// chatDMConversation is the teacher-facing view of one in-memory DM room.
+type chatDMConversation struct {
+	Key            string       `json:"key"`
+	Members        []chatSender `json:"members"`
+	MessageCount   int          `json:"messageCount"`
+	LatestSeq      uint64       `json:"latestSeq"`
+	OnlineStudents int          `json:"onlineStudents"`
+	Paused         bool         `json:"paused"`
+	LastMessage    *chatMessage `json:"lastMessage,omitempty"`
 }

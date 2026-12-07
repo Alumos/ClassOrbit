@@ -128,6 +128,8 @@ export type ScheduleData = { lessons: ScheduleLesson[]; changes: ScheduleChange[
 
 export type ChatSender = { role: 'student' | 'teacher'; id: string; name: string }
 export type ChatMessage = { id: string; seq: number; clientMessageId: string; sender: ChatSender; text: string; createdAt: string }
-export type ChatSnapshot = { roomId: number; epoch: string; latestSeq: number; messages: ChatMessage[]; onlineStudents: number; paused: boolean }
+export type ChatSnapshot = { roomId: number; epoch: string; latestSeq: number; messages: ChatMessage[]; onlineStudents: number; paused: boolean; onlinePeers?: string[] }
 export type ChatIdentity = { roomId: number; classId: number; className: string; title: string; studentId: number; name: string; expiresAt: number }
 export type ChatRoom = { roomId: number; classId: number; className: string; title: string; messageCount: number; onlineStudents: number; paused: boolean }
+export type ChatPeer = { peer: string; role: 'student' | 'teacher'; id: string; name: string; studentNo?: string; online: boolean; messageCount: number; latestSeq: number; lastMessage?: ChatMessage }
+export type ChatDMConversation = { key: string; members: ChatSender[]; messageCount: number; latestSeq: number; onlineStudents: number; paused: boolean; lastMessage?: ChatMessage }

@@ -171,4 +171,23 @@ GET /api/integration/classes?teacher_username=teacher
 - `PATCH /api/chat/rooms/{sessionId}`：`{ paused: boolean }`，暂停/恢复学生发言。
 - `DELETE /api/chat/rooms/{sessionId}/messages`：清空本场消息并更换 epoch。
 
+### 私聊
+
+群聊之外支持同场次私聊：学生可私聊本场已签到（present/late）的同班同学和老师；老师可查看、清空本班任意私聊会话。私聊消息同样只在内存暂存，不写 SQLite；每会话最多 200 条/256KiB，最多保留 2 小时。结束课堂、删除学生/班级、考勤改为 absent/leave、恢复数据库都会撤销私聊资格并清除消息。群聊「暂停发言」同步禁止学生私聊发言（老师↔学生不受影响）；清空群聊不清空私聊。
+
+学生私聊接口（均需要学生 Cookie，服务端由凭证推导房间，不接受指定发送者）：
+
+- `GET /api/public/chat/dm/peers`：可私聊对象列表（老师置顶 + 同班已签到同学，不含自己），含在线状态、消息数、latestSeq 和最后一条消息预览。
+- `GET /api/public/chat/dm/{peer}/events`：SSE，`peer` 为 `teacher` 或对方学生 ID；快照含 `onlinePeers`（在线参与者 token，`s{id}`/`t1`）。
+- `POST /api/public/chat/dm/{peer}/messages`：发送 `{ text, clientMessageId, epoch }`，校验与群聊一致（1–500 字符、去重、epoch）。
+
+教师私聊接口（需要教师会话）：
+
+- `GET /api/chat/rooms/{sessionId}/dm`：本场私聊会话列表（成员、消息数、最后一条预览），按最近活动排序。
+- `GET /api/chat/rooms/{sessionId}/dm/{key}/events`：SSE 查看任意会话；`key` 形如 `{sessionId}-{参与者A}-{参与者B}`（参与者按字典序，`s{id}`/`t1`）。
+- `POST /api/chat/rooms/{sessionId}/dm/{key}/messages`：仅在老师本人是会话成员（老师↔学生）时可发言；学生↔学生会话为只读观察，发言返回 403 `dm_forbidden`。
+- `DELETE /api/chat/rooms/{sessionId}/dm/{key}/messages`：清空单个会话并更换 epoch，写入审计 `chat.dm_clear`（只记 key 与条数，不记正文）。
+
+私聊错误码沿用群聊约定，新增：403 `dm_forbidden`（非成员发言/进入）、404 `peer_unavailable`（对方已无资格）、404 `dm_not_found`（会话不存在）、422 `invalid_peer`/`invalid_key`。容量：全局最多 200 个私聊会话、每会话 8 连接、每学生 3 条私聊流、教师私聊流共 10 条；全局 500 连接与群聊共享。
+
 生产反向代理必须允许 SSE 长连接并禁用缓冲，读取超时需大于 20 秒心跳周期（建议 75 秒）。如代理改写 Host，可设置 `CHAT_ORIGIN=https://实际访问域名`。部署时保持 `CHAT_ENABLED=false` 可完全关闭入口和聊天接口，不影响原签到功能。

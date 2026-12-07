@@ -16,7 +16,7 @@ export async function chatApi<T>(path: string, init?: RequestInit): Promise<T> {
     const response = await fetch(`/api${path}`, { ...init, signal: controller.signal, cache: 'no-store', credentials: 'same-origin' })
     const body = await response.json().catch(() => null)
     if (!response.ok) {
-      if (response.status === 401 && path.startsWith('/chat/')) window.dispatchEvent(new CustomEvent('classorbit:unauthorized'))
+      if (response.status === 401 && path.startsWith('/chat/') && !path.startsWith('/public/')) window.dispatchEvent(new CustomEvent('classorbit:unauthorized'))
       throw new ChatError(body?.error || '聊天室暂时不可用', response.status, body?.code)
     }
     return body as T

@@ -58,6 +58,8 @@ classorbit/
 ├── compose.yaml            # 从源码构建并部署
 ├── compose.deploy.yaml     # 直接使用预构建镜像部署
 ├── .env.example            # 部署环境变量示例
+├── packaging/windows/      # Windows 免安装包的配置模板、批处理和说明
+├── scripts/                # 版本检查、Windows 打包、Docker 数据导出
 └── Makefile                # 本地构建、测试和容器命令
 ```
 
@@ -85,7 +87,9 @@ classorbit/
 4. 发布到 `ghcr.io/<GitHub 用户名或组织>/classorbit`。
 5. 为镜像附加 SBOM、构建来源以及版本标签。
 
-推送到 `main` 和提交 Pull Request 只运行测试，不构建发布镜像。推送 `v1.2.3` 形式的 Git Tag 后会生成 `latest`、`1.2.3`、`1.2` 与 `sha-xxxxxxx` 标签；也可以从 Actions 页面手动触发发布。
+同一工作流还会在 Ubuntu 上交叉编译 Windows 免安装包（`windows-amd64`、`windows-arm64` 两个 zip），并在真实 Windows 运行器上冒烟测试启动、导出和导入；版本 Tag 发布时两个 zip 会附加到 GitHub Release。
+
+推送到 `main` 和提交 Pull Request 会运行测试并生成 Windows 包（Actions 页面的 `classorbit-windows` 产物），但不构建发布镜像。推送 `v1.2.3` 形式的 Git Tag 后会生成 `latest`、`1.2.3`、`1.2` 与 `sha-xxxxxxx` 标签；也可以从 Actions 页面手动触发发布。
 
 Tag 发布前，Actions 会校验根目录 `VERSION`、`CHANGELOG.md` 和 Git Tag 完全一致。`VERSION` 是唯一的应用版本来源，私有前端包固定使用 `0.0.0`。版本镜像发布成功后会自动创建 GitHub Release。已经公开的版本 Tag 不应移动或覆盖。
 
@@ -219,6 +223,49 @@ SQLite 使用 WAL 模式。备份通过独立只读连接生成，避免长时�
 教学网页使用 `/published/{publicId}/{revision}/...`，其中 revision 标识内容版本；旧 `/published-v2/...` 自动跳转到相同网页。更新镜像时保持原 `DATA_VOLUME_NAME` 和 `/app/data` 挂载即可沿用全部数据，无需导出导入或重新上传。此前若 CDN 缓存过旧 `/published/` 的 HTML，升级时清除该路径缓存，使最新 HTML 缓存策略生效。
 
 上传的教学网页由数据库保存可恢复的压缩源，并解压到数据卷内的 `site-cache/` 提供静态访问。单个 ZIP 最大 32MB，项目解压后最大 128MB、最多 2000 个文件；教学网页压缩源总量上限为 384MB。项目必须包含 `index.html`，内部 CSS、JavaScript、图片等文件应使用相对路径；只运行静态 HTML、CSS、JavaScript 和资源文件，不支持 PHP、Python、Node 等服务端程序。
+
+## Windows 一键运行（免安装）
+
+适合直接在教师电脑上运行、学生通过校内局域网访问。要求 Windows 10/11 64 位，不需要安装 Docker、Go、Node.js 或数据库。
+
+1. 从 GitHub Release（或 Actions 产物 `classorbit-windows`）下载 `ClassOrbit-<版本>-windows-amd64.zip`，解压到固定位置，例如 `D:\ClassOrbit`。
+2. 双击 `ClassOrbit.exe`。窗口会显示教师访问地址和学生访问地址（`http://教师电脑IP:8080`），并自动打开浏览器；关闭窗口即停止服务。
+3. 首次运行如遇 SmartScreen，点“更多信息 → 仍要运行”；防火墙提示请允许访问。学生仍无法访问时，运行包内 `allow-firewall.bat`，它只为 `ClassOrbit.exe` 放行入站连接。
+
+包内结构：
+
+```text
+ClassOrbit/
+├── ClassOrbit.exe        # 单文件服务，已内置前端
+├── classorbit.env        # 配置：端口、聊天、自动备份等，与 .env.example 同名变量
+├── import-data.bat       # 把备份文件或导出文件夹拖到它上面即可导入
+├── export-data.bat       # 运行中也可导出一致性备份
+├── allow-firewall.bat    # 可选：放行 Windows 防火墙
+└── data/                 # 首次启动后生成，全部数据都在这里
+```
+
+端口在 `classorbit.env` 中用 `PORT=8080` 修改（1-65535），`LAN_ACCESS=true` 允许局域网访问、`false` 仅本机；需要绑定指定网卡时仍可写完整的 `ADDR`，此时 `PORT` 只替换其中的端口。`classorbit.env` 中的相对路径以 exe 所在目录为准，系统环境变量优先于该文件。程序启动时先占用端口，重复双击会直接提示端口已被占用，不会并发打开同一数据库。升级时关闭窗口、用新版本文件覆盖（保留 `data/` 与 `classorbit.env`）后再启动即可。
+
+本地打包（macOS/Linux 均可交叉编译）：
+
+```bash
+make windows
+```
+
+### 从 Docker 部署迁移到 Windows 版
+
+两种导出方式任选其一：
+
+- **不停机**：在 Docker 版后台“系统设置 → 数据备份与恢复”点“下载”，得到 `classorbit-backup-*.db`。
+- **服务器脚本**：在 compose 目录中运行下面的脚本。它会短暂停止容器以完成 WAL 合并，复制数据库后立即重新启动容器（复制失败也会启动）。
+
+```bash
+sh scripts/export-docker-data.sh
+```
+
+然后在 Windows 上先关闭 `ClassOrbit.exe`，把 `.db` 文件或导出文件夹拖到 `import-data.bat` 上（也可执行 `ClassOrbit.exe import <路径>`）。导入会先在暂存区合并残留 WAL、校验完整性/外键/教学网页源并自动升级数据库结构，全部通过后才替换；原有数据整体移到 `data\backups\before-import-<时间>\`，不会删除。导入后旧登录凭证失效，使用原教师账号重新登录。旧版 `classpoint.db` 同样可以直接导入。
+
+新版镜像也可在运行中导出：`docker compose exec classorbit /app/classorbit export /app/data/export.db`。
 
 ## 本地运行
 

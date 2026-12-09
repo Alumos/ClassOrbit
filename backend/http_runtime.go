@@ -13,9 +13,8 @@ import (
 	"time"
 )
 
-func runHTTP(addr string, handler http.Handler, beforeShutdown ...func()) error {
+func runHTTP(listener net.Listener, handler http.Handler, beforeShutdown ...func()) error {
 	httpServer := &http.Server{
-		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       5 * time.Minute, // Allow large backup and teaching-site uploads.
@@ -27,7 +26,7 @@ func runHTTP(addr string, handler http.Handler, beforeShutdown ...func()) error 
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(stop)
 	errs := make(chan error, 1)
-	go func() { errs <- httpServer.ListenAndServe() }()
+	go func() { errs <- httpServer.Serve(listener) }()
 	select {
 	case err := <-errs:
 		if errors.Is(err, http.ErrServerClosed) {

@@ -1,4 +1,4 @@
-name: Test and publish container
+name: Test and publish
 
 on:
   push:
@@ -123,24 +123,122 @@ jobs:
           provenance: mode=max
           sbom: true
 
+  windows-package:
+    name: Build Windows package
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend
+        working-directory: frontend
+        run: npm ci && npm run build
+
+      - name: Build portable packages
+        env:
+          SKIP_FRONTEND_BUILD: '1'
+          VCS_REF: ${{ github.sha }}
+        run: |
+          sh scripts/package-windows.sh amd64 dist
+          sh scripts/package-windows.sh arm64 dist
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: classorbit-windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  windows-smoke:
+    name: Smoke test on Windows
+    needs: windows-package
+    runs-on: windows-latest
+    env:
+      # Custom port and loopback-only binding exercise PORT / LAN_ACCESS.
+      PORT: '18080'
+      LAN_ACCESS: 'false'
+      OPEN_BROWSER: 'false'
+      CLASSORBIT_NO_PAUSE: '1'
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: classorbit-windows
+
+      - name: Start, export, import and restart
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Get-ChildItem -Filter '*-windows-amd64.zip' | Select-Object -First 1
+          Expand-Archive $zip.FullName -DestinationPath pkg
+          $app = (Get-ChildItem pkg -Directory | Select-Object -First 1).FullName
+          $exe = Join-Path $app 'ClassOrbit.exe'
+          function Wait-Healthy {
+            for ($i = 0; $i -lt 60; $i++) {
+              try { return Invoke-RestMethod http://127.0.0.1:18080/api/health } catch { Start-Sleep -Milliseconds 500 }
+            }
+            throw 'server did not become healthy'
+          }
+          # Start from an unrelated working directory: data must stay beside the exe.
+          $server = Start-Process $exe -WorkingDirectory $env:RUNNER_TEMP -PassThru -NoNewWindow
+          $health = Wait-Healthy
+          if (-not $health.ok) { throw 'unhealthy' }
+          $page = Invoke-WebRequest http://127.0.0.1:18080/ -UseBasicParsing
+          $asset = [regex]::Match($page.Content, '/assets/[^"]+\.js').Value
+          $js = Invoke-WebRequest "http://127.0.0.1:18080$asset" -UseBasicParsing -Headers @{ 'Accept-Encoding' = 'gzip' }
+          if ($js.Headers['Content-Type'] -notlike 'text/javascript*') { throw "bad script type: $($js.Headers['Content-Type'])" }
+          & $exe export (Join-Path $env:RUNNER_TEMP 'export.db')
+          if ($LASTEXITCODE -ne 0) { throw 'export failed' }
+          & $exe import (Join-Path $env:RUNNER_TEMP 'export.db')
+          if ($LASTEXITCODE -eq 0) { throw 'import must refuse while the server runs' }
+          Stop-Process -Id $server.Id -Force
+          Start-Sleep -Seconds 1
+          & $exe import (Join-Path $env:RUNNER_TEMP 'export.db')
+          if ($LASTEXITCODE -ne 0) { throw 'import failed' }
+          if (-not (Test-Path (Join-Path $app 'data\classorbit.db'))) { throw 'database not beside exe' }
+          $server = Start-Process $exe -PassThru -NoNewWindow
+          $health = Wait-Healthy
+          Stop-Process -Id $server.Id -Force
+          if (-not $health.database) { throw 'imported database unhealthy' }
+
   release:
     name: Publish GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: publish
+    needs: [publish, windows-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Download Windows packages
+        uses: actions/download-artifact@v4
+        with:
+          name: classorbit-windows
+          path: windows
+
       - name: Create release from tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "Release ${GITHUB_REF_NAME} already exists"
+            gh release upload "${GITHUB_REF_NAME}" windows/*.zip --repo "${GITHUB_REPOSITORY}" --clobber
             exit 0
           fi
-          gh release create "${GITHUB_REF_NAME}" \
+          gh release create "${GITHUB_REF_NAME}" windows/*.zip \
             --repo "${GITHUB_REPOSITORY}" \
             --verify-tag \
             --title "ClassOrbit ${GITHUB_REF_NAME}" \

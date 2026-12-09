@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -48,28 +49,45 @@ func main() {
 		fmt.Println(buildVersionText())
 		return
 	}
-	dataDir := env("DATA_DIR", "data")
+	if _, err := loadPortableConfig(); err != nil {
+		fatalf("读取配置文件失败：%v", err)
+	}
+	if len(os.Args) > 1 {
+		os.Exit(runCommand(os.Args[1], os.Args[2:]))
+	}
+	prepareConsole()
+	registerStaticMIMETypes()
+	// Claim the port before touching the database so a second copy started by
+	// mistake exits immediately instead of running backups beside the first.
+	addr, err := listenAddr()
+	if err != nil {
+		fatalf("%v", err)
+	}
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		fatalf("无法监听 %s：%v\n端口可能已被占用（ClassOrbit 是否已在运行？），可在 %s 中修改 PORT", addr, err, portableConfigName)
+	}
+	dataDir := appPath(env("DATA_DIR", "data"))
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
-		log.Fatal(err)
+		fatalf("%v", err)
 	}
 	dbPath := databasePath(dataDir)
 	if backup, err := backupBeforeUpgrade(dbPath); err != nil {
-		log.Fatalf("database upgrade backup failed: %v", err)
+		fatalf("database upgrade backup failed: %v", err)
 	} else if backup != "" {
 		log.Printf("database rollback backup ready: %s", backup)
 	}
 	db, err := openStore(dbPath)
 	if err != nil {
-		log.Fatal(err)
+		fatalf("%v", err)
 	}
 	if err := initializeTeacherFromEnvironment(db); err != nil {
-		log.Fatal(err)
+		fatalf("%v", err)
 	}
 
-	publicDir := env("PUBLIC_DIR", "frontend/dist")
-	public := os.DirFS(publicDir)
+	public, publicLabel := frontendFS()
 	if _, err := fs.Stat(public, "index.html"); err != nil {
-		log.Fatalf("frontend not found in %s: %v", publicDir, err)
+		fatalf("frontend not found in %s: %v", publicLabel, err)
 	}
 	s := &server{
 		db:               db,
@@ -77,7 +95,7 @@ func main() {
 		integrationToken: strings.TrimSpace(os.Getenv("CLASS_SYSTEM_TOKEN")),
 	}
 	if err := s.refreshTeachingSiteRegistry(); err != nil {
-		log.Fatal(err)
+		fatalf("%v", err)
 	}
 	if err := s.pruneSiteCache(); err != nil {
 		log.Printf("warning: teaching-site cache cleanup failed: %v", err)
@@ -92,11 +110,20 @@ func main() {
 	defer stopBackups()
 	mux := http.NewServeMux()
 	s.routes(mux)
-	addr := env("ADDR", "127.0.0.1:8080")
-	log.Printf("ClassOrbit server running at http://%s", addr)
-	if err := runHTTP(addr, logRequests(securityHeaders(rateLimitPublic(s.maintenance(s.requireTeacher(mux))))), stopChat); err != nil {
-		log.Fatal(err)
+	handler := securityHeaders(rateLimitPublic(s.maintenance(s.requireTeacher(mux))))
+	if env("LOG_REQUESTS", "true") == "true" {
+		handler = logRequests(handler)
 	}
+	announceServer(listener, dataDir)
+	if err := runHTTP(listener, handler, stopChat); err != nil {
+		fatalf("%v", err)
+	}
+}
+
+func fatalf(format string, args ...any) {
+	log.Printf(format, args...)
+	pauseBeforeExit()
+	os.Exit(1)
 }
 
 // Optional bootstrap for unattended deployments. Existing database credentials always win.
@@ -223,6 +250,7 @@ func (s *server) routes(mux *http.ServeMux) {
 	})
 
 	assets := http.FileServer(http.FS(s.public))
+	compressed := newGzipAssets(s.public)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
@@ -233,6 +261,9 @@ func (s *server) routes(mux *http.ServeMux) {
 			if _, err := fs.Stat(s.public, strings.TrimPrefix(r.URL.Path, "/")); err == nil {
 				if strings.HasPrefix(r.URL.Path, "/assets/") {
 					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+					if compressed.serve(w, r, strings.TrimPrefix(r.URL.Path, "/")) {
+						return
+					}
 				}
 				assets.ServeHTTP(w, r)
 				return

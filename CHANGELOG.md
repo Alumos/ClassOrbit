@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-09
+
 ### Added
 
 - Windows 免安装包：单文件 `ClassOrbit.exe` 内置前端，双击即启动并显示局域网学生访问地址；配置写在同目录 `classorbit.env`（`PORT` 自定义端口、`LAN_ACCESS` 控制局域网访问），数据保存在 exe 旁的 `data/`。GitHub Actions 交叉编译 amd64/arm64 两个 zip，在 Windows 运行器上冒烟测试后随版本 Release 发布。
@@ -14,6 +16,10 @@
 - 前端带指纹的静态资源按需 gzip 压缩并缓存在内存，整班同时打开页面时传输量约降至三分之一。
 - 启动时先占用端口再打开数据库，重复启动会立即报错退出；新增 `LOG_REQUESTS` 开关用于关闭逐条请求日志。
 - 显式注册 JS/CSS 等 MIME 类型，避免部分 Windows 注册表把 `.js` 识别为 `text/plain` 导致页面空白；Windows 控制台关闭“快速编辑”，防止误点窗口后服务卡住。
+
+### Notes
+
+- 无数据库结构变更。Docker 部署升级方式不变；新增的 Windows 包可通过后台下载的备份或 `scripts/export-docker-data.sh` 导出的数据直接导入。
 
 ## [1.11.0] - 2026-12-07
 

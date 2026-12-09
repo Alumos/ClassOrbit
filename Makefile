@@ -1,7 +1,7 @@
 APP_VERSION := $(shell tr -d '\r\n' < VERSION)
 BUILD_COMMIT := $(shell git rev-parse --short=12 HEAD 2>/dev/null || printf unknown)
 
-.PHONY: build dev test version release-check docker-up docker-down docker-logs
+.PHONY: build dev test version release-check windows docker-up docker-down docker-logs
 
 build:
 	cd frontend && npm run build
@@ -20,6 +20,9 @@ version:
 
 release-check:
 	@sh scripts/release-check.sh
+
+windows:
+	sh scripts/package-windows.sh amd64 dist
 
 docker-up:
 	docker compose up -d --build

@@ -10,3 +10,6 @@ frontend/*.tsbuildinfo
 *.db
 *.db-shm
 *.db-wal
+
+backend/webui/
+/dist/
